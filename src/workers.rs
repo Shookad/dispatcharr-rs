@@ -26,6 +26,17 @@ pub fn spawn_all(state: AppState) {
             let _ = sync_all_xc_vod(&vod_state).await;
         }
     });
+
+    let watch_state = state.clone();
+    tokio::spawn(async move {
+        // Check upstream Dispatcharr/Dispatcharr releases 30s after startup, then every 24h
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+        loop {
+            interval.tick().await;
+            let _ = check_upstream_release(&watch_state).await;
+        }
+    });
 }
 
 /// Dispatches an event to all active Connect webhook integrations subscribed to `event_type`.
@@ -294,4 +305,104 @@ pub async fn auto_match_epg(State(state): State<AppState>, _auth: AuthUser) -> i
     }
 
     Json(json!({"matched": matched}))
+}
+
+/// Checks GitHub for newer releases of upstream `Dispatcharr/Dispatcharr`.
+pub async fn check_upstream_release(state: &AppState) -> Value {
+    let current = env!("CARGO_PKG_VERSION");
+    let url = "https://api.github.com/repos/Dispatcharr/Dispatcharr/releases/latest";
+
+    let resp = match state
+        .http
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return json!({
+                "current": current,
+                "update_available": false,
+                "error": format!("GitHub API returned {}", r.status())
+            });
+        }
+        Err(e) => {
+            return json!({
+                "current": current,
+                "update_available": false,
+                "error": e.to_string()
+            });
+        }
+    };
+
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return json!({
+                "current": current,
+                "update_available": false,
+                "error": e.to_string()
+            });
+        }
+    };
+
+    let raw_tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let latest = raw_tag.trim_start_matches('v');
+    let html_url = body
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/Dispatcharr/Dispatcharr/releases");
+    let update_available = !latest.is_empty() && latest != current;
+
+    if update_available {
+        let title = format!("Upstream Dispatcharr update available: v{latest}");
+        let exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM core_systemnotification WHERE title = ?",
+        )
+        .bind(&title)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or((0,));
+
+        if exists.0 == 0 {
+            let msg = format!(
+                "Running dispatcharr-rs v{current}. Upstream Dispatcharr v{latest} is out: {html_url}"
+            );
+            let _ = sqlx::query(
+                "INSERT INTO core_systemnotification (title, message, level) VALUES (?, ?, 'info')",
+            )
+            .bind(&title)
+            .bind(&msg)
+            .execute(&state.db)
+            .await;
+
+            tracing::info!("{title} ({html_url})");
+            state.emit_ws_event(
+                "upstream_update_available",
+                json!({"current": current, "latest": latest, "url": html_url}),
+            );
+            dispatch_webhook(
+                state,
+                "upstream_update_available",
+                json!({"current": current, "latest": latest, "url": html_url}),
+            )
+            .await;
+        }
+    }
+
+    json!({
+        "current": current,
+        "latest": latest,
+        "update_available": update_available,
+        "url": html_url
+    })
+}
+
+/// HTTP endpoint: `GET /api/core/upstream-update/`
+pub async fn upstream_update_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(check_upstream_release(&state).await)
 }

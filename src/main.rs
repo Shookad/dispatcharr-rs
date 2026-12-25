@@ -114,6 +114,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let api_core = Router::new()
         .route("/version/", get(core_api::version_handler))
+        .route("/upstream-update/", get(workers::upstream_update_handler))
         .route("/settings/env/", get(core_api::environment_handler))
         .route("/settings/", get(core_api::list_settings))
         .route(
