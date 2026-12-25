@@ -1,0 +1,1 @@
+const r=new Intl.Collator(void 0,{sensitivity:"base"}),s=t=>[...t].sort((e,o)=>{if(!!e.locked!=!!o.locked)return e.locked?-1:1;const n=r.compare(e.name||"",o.name||"");return n!==0?n:(e.id??0)-(o.id??0)});export{s};

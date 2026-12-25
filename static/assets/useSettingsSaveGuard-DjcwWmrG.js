@@ -1,0 +1,1 @@
+import{r as e}from"./index-CZaBt4ov.js";function s(){const r=e.useRef(!1),t=e.useCallback(async a=>{r.current=!0;try{return await a()}finally{r.current=!1}},[]);return{isSavingRef:r,runSave:t}}export{s as u};
