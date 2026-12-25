@@ -4,6 +4,7 @@ mod core_logic;
 mod db;
 mod state;
 mod static_ui;
+mod workers;
 
 use axum::{
     routing::{delete, get, patch, post},
@@ -43,7 +44,8 @@ async fn main() {
     let jwt_secret = load_or_create_jwt_secret(&data_dir);
     let state = AppState::new(pool, data_dir, jwt_secret);
 
-    // Background scheduler (replaces Celery Beat for periodic M3U/EPG refreshes)
+    // Background workers: DVR FFmpeg recorder, XC VOD sync, and periodic M3U refresh
+    workers::spawn_all(state.clone());
     let sched_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
@@ -211,6 +213,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/epgdata/", get(epg_api::list_epg_data))
         .route("/grid/", get(epg_api::epg_grid))
         .route("/current-programs/", get(epg_api::current_programs))
+        .route("/auto-match/", post(workers::auto_match_epg))
         .route("/import/", post(epg_api::import_epg));
 
     let api_vod = Router::new()
@@ -218,7 +221,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/movies/", get(vod_api::list_movies))
         .route("/series/", get(vod_api::list_series))
         .route("/episodes/", get(vod_api::list_episodes))
-        .route("/all/", get(vod_api::list_unified_content));
+        .route("/all/", get(vod_api::list_unified_content))
+        .route("/sync/", post(workers::trigger_vod_sync));
 
     let api_backups = Router::new()
         .route("/", get(platform_api::list_backups))
