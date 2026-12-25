@@ -255,7 +255,9 @@ impl Source {
 }
 
 enum Started {
-    Shared(Arc<ChannelBroadcast>),
+    /// The receiver is subscribed before the pump starts, so the first viewer
+    /// sees the stream from its first byte.
+    Shared(Arc<ChannelBroadcast>, broadcast::Receiver<bytes::Bytes>),
     Redirect(String),
 }
 
@@ -312,10 +314,11 @@ async fn start_upstream(state: &AppState, channel_id: i64) -> Result<Started, Re
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (stop, _) = watch::channel(false);
         let bc = Arc::new(ChannelBroadcast { tx, stream_id: t.stream_id, content_type, stop });
+        let first_rx = bc.tx.subscribe();
         state.channel_streams.insert(channel_id, bc.clone());
         tokio::spawn(pump(state.clone(), channel_id, t.account_id, bc.clone(), source));
         state.emit_ws_event("channel_started", json!({"channel_id": channel_id, "stream_id": t.stream_id}));
-        return Ok(Started::Shared(bc));
+        return Ok(Started::Shared(bc, first_rx));
     }
     Err(if all_full {
         (StatusCode::SERVICE_UNAVAILABLE, "All provider connections for this channel are in use").into_response()
@@ -365,15 +368,17 @@ async fn serve_shared(state: &AppState, channel_id: i64, ctx: ViewerCtx) -> Resp
         .get(&channel_id)
         .map(|b| b.clone())
         .filter(|b| !*b.stop.borrow());
-    let bc = match existing {
-        Some(b) => b,
+    let (bc, rx) = match existing {
+        Some(b) => {
+            let rx = b.tx.subscribe();
+            (b, rx)
+        }
         None => match start_upstream(state, channel_id).await {
-            Ok(Started::Shared(b)) => b,
+            Ok(Started::Shared(b, rx)) => (b, rx),
             Ok(Started::Redirect(url)) => return Redirect::temporary(&url).into_response(),
             Err(resp) => return resp,
         },
     };
-    let rx = bc.tx.subscribe();
     drop(guard);
     viewer_response(state, channel_id, bc, rx, ctx)
 }
@@ -420,9 +425,6 @@ fn viewer_response(
 
     let stream = async_stream::stream! {
         let _guard = guard;
-        if *stop_rx.borrow() {
-            return;
-        }
         loop {
             tokio::select! {
                 r = rx.recv() => match r {
@@ -437,6 +439,18 @@ fn viewer_response(
                 changed = stop_rx.changed() => {
                     if changed.is_err() || *stop_rx.borrow() { break; }
                 }
+            }
+        }
+        // The upstream ended or was stopped: send what is already buffered
+        // (a short response can finish before the viewer reads any of it).
+        loop {
+            match rx.try_recv() {
+                Ok(b) => {
+                    bytes_sent.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    yield Ok::<_, std::io::Error>(b);
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
     };
