@@ -16,13 +16,34 @@ fn host_from_headers(headers: &HeaderMap) -> String {
     headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
+        .filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')))
         .unwrap_or("localhost:9191")
         .to_string()
 }
 
+/// `https` when a reverse proxy says the client connected over TLS.
+pub fn scheme_from_headers(headers: &HeaderMap) -> &'static str {
+    match headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        Some(p) if p.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
+    }
+}
+
+/// Base URL (`scheme://host`) for links in generated playlists.
+pub fn base_url(headers: &HeaderMap) -> String {
+    format!("{}://{}", scheme_from_headers(headers), host_from_headers(headers))
+}
+
+/// How channel URLs in a generated playlist are written.
+enum StreamLinks<'a> {
+    /// `/proxy/ts/stream/<uuid>`: unguessable, needs no credentials.
+    Uuid,
+    /// `/live/<user>/<pass>/<id>.ts`: what XC clients expect from get.php.
+    Xc { username: &'a str, password: &'a str },
+}
+
 pub async fn m3u_output_bare(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let host = host_from_headers(&headers);
-    build_m3u_response(&state, &host, None).await
+    build_m3u_response(&state, &base_url(&headers), None, StreamLinks::Uuid).await
 }
 
 pub async fn m3u_output_profile(
@@ -30,17 +51,17 @@ pub async fn m3u_output_profile(
     headers: HeaderMap,
     Path(profile_name): Path<String>,
 ) -> impl IntoResponse {
-    let host = host_from_headers(&headers);
-    build_m3u_response(&state, &host, Some(profile_name)).await
+    build_m3u_response(&state, &base_url(&headers), Some(profile_name), StreamLinks::Uuid).await
 }
 
 async fn build_m3u_response(
     state: &AppState,
-    host: &str,
+    base: &str,
     _profile_name: Option<String>,
+    links: StreamLinks<'_>,
 ) -> impl IntoResponse {
     let rows = sqlx::query(
-        "SELECT c.id, c.channel_number, c.name, c.tvg_id, g.name AS group_name, l.url AS logo_url
+        "SELECT c.id, c.uuid, c.channel_number, c.name, c.tvg_id, g.name AS group_name, l.url AS logo_url
          FROM channels_channel c
          LEFT JOIN channels_channelgroup g ON g.id = c.channel_group_id
          LEFT JOIN channels_logo l ON l.id = c.logo_id
@@ -50,10 +71,19 @@ async fn build_m3u_response(
     .await
     .unwrap_or_default();
 
-    let mut out = format!("#EXTM3U url-tvg=\"http://{host}/output/epg\"\n");
+    let epg_url = match &links {
+        StreamLinks::Uuid => format!("{base}/output/epg"),
+        StreamLinks::Xc { username, password } => format!(
+            "{base}/xmltv.php?username={}&password={}",
+            urlencode(username),
+            urlencode(password)
+        ),
+    };
+    let mut out = format!("#EXTM3U url-tvg=\"{epg_url}\"\n");
     for r in rows {
         let id: i64 = r.get("id");
-        let name: String = r.get("name");
+        let uuid: String = r.get("uuid");
+        let name: String = r.get::<String, _>("name").replace(['\n', '\r'], " ");
         let chno = format_channel_number(r.get::<Option<f64>, _>("channel_number"), "");
         let tvg_id: Option<String> = r.get("tvg_id");
         let group_name: Option<String> = r.get("group_name");
@@ -72,7 +102,15 @@ async fn build_m3u_response(
         if let Some(ref grp) = group_name.filter(|s| !s.is_empty()) {
             out.push_str(&format!(" group-title=\"{grp}\""));
         }
-        out.push_str(&format!(",{name}\nhttp://{host}/proxy/ts/stream/{id}\n"));
+        let url = match &links {
+            StreamLinks::Uuid => format!("{base}/proxy/ts/stream/{uuid}"),
+            StreamLinks::Xc { username, password } => format!(
+                "{base}/live/{}/{}/{id}.ts",
+                urlencode(username),
+                urlencode(password)
+            ),
+        };
+        out.push_str(&format!(",{name}\n{url}\n"));
     }
 
     (
@@ -159,7 +197,6 @@ pub async fn xc_get(
     headers: HeaderMap,
     Query(q): Query<XcQuery>,
 ) -> impl IntoResponse {
-    let host = host_from_headers(&headers);
     let (u, p) = match (q.username.as_deref(), q.password.as_deref()) {
         (Some(u), Some(p)) => (u, p),
         _ => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
@@ -167,7 +204,9 @@ pub async fn xc_get(
     if authorize_xc(&state, u, p).await.is_none() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-    build_m3u_response(&state, &host, None).await.into_response()
+    build_m3u_response(&state, &base_url(&headers), None, StreamLinks::Xc { username: u, password: p })
+        .await
+        .into_response()
 }
 
 pub async fn xc_xmltv(State(state): State<AppState>, Query(q): Query<XcQuery>) -> impl IntoResponse {
@@ -239,7 +278,9 @@ pub async fn xc_player_api(
             Json(streams).into_response()
         }
         _ => {
-            let (server_host, port) = host.split_once(':').unwrap_or((&host, "9191"));
+            let https = scheme_from_headers(&headers) == "https";
+            let default_port = if https { "443" } else { "80" };
+            let (server_host, port) = host.split_once(':').unwrap_or((&host, default_port));
             Json(json!({
                 "user_info": {
                     "username": user.username,
@@ -256,7 +297,7 @@ pub async fn xc_player_api(
                     "url": server_host,
                     "port": port,
                     "https_port": "443",
-                    "server_protocol": "http",
+                    "server_protocol": if https { "https" } else { "http" },
                     "rtmp_port": "1935",
                     "timezone": "UTC",
                     "timestamp_now": chrono::Utc::now().timestamp()
@@ -265,6 +306,10 @@ pub async fn xc_player_api(
             .into_response()
         }
     }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 fn xml_escape(s: &str) -> String {

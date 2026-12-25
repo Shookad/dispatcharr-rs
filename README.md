@@ -43,7 +43,27 @@ docker run -d \
 
 - `DISPATCHARR_PORT` (default `9191`)
 - `DISPATCHARR_DATA_DIR` (default `/data`)
+- `DISPATCHARR_TRUSTED_PROXIES` (default `127.0.0.1/32,::1/128`): comma-separated IPs/CIDRs whose `X-Forwarded-For` is trusted. Behind Caddy/nginx on the Docker host, include the Docker bridge (e.g. `172.16.0.0/12`).
+- `DISPATCHARR_MAX_HLS_SESSIONS` (default `2`): concurrent Safari/iOS HLS transcodes (each is a CPU-only `libx264` encode).
+- `DISPATCHARR_XC_ALLOW_LOGIN_PASSWORD` (default `true`): let XC clients use a user's login password when no XC password is set. Set to `false` once every XC user has an XC password.
 - `RUST_LOG` (default `dispatcharr_rs=info,tower_http=info`)
+
+### Setting a Password
+
+```bash
+docker exec -it dispatcharr dispatcharr-rs set-password <username>               # prompts twice, no echo
+docker exec -it dispatcharr dispatcharr-rs set-password <username> --create-admin
+```
+
+## Security Model
+
+- **Roles:** `user_level` follows Dispatcharr (Streamer 0, Standard 1, Admin 10). Writes and secret-bearing reads (users, M3U accounts, EPG sources, logs, backups, webhooks, plugins) are admin-only; other reads need any signed-in user.
+- **Tokens:** only access JWTs authenticate requests; refresh tokens are accepted only by `/api/accounts/token/refresh/`. WebSocket events need `?token=<access JWT>`.
+- **Network access:** the UI's *Network Access* setting (`network_access`) is enforced per category: `M3U_EPG` (M3U/EPG/HDHR, private networks by default), `STREAMS`, `XC_API`, `UI` (open by default). Loopback is always allowed.
+- **Stream URLs:** generated playlists and HDHR lineups use channel UUIDs. Sequential numeric IDs on `/proxy/ts/stream/` and `/proxy/hls/` follow the `M3U_EPG` allowlist instead, unless XC credentials are used (`/live/<user>/<pass>/<id>.ts`).
+- **XC auth:** uses the per-user *XC password* from the user editor, falling back to the login password (see above). Successful checks are cached for 5 minutes; PBKDF2 runs off the async runtime with at most 2 hashes at once; 10 failures per minute lock a username for a minute.
+- **Provider connections:** one upstream connection per channel is shared by all viewers and closed 5 s after the last one leaves. Each M3U account's `max_streams` is enforced, falling through to the channel's next stream when an account is full.
+- **Backups:** created with `VACUUM INTO` (consistent while live). Downloads need a one-time 60 s token (what the UI uses) or an admin credential. Restores are staged and applied at the next start; the previous database is kept as `dispatcharr.db.pre-restore-<time>`.
 
 ## Migrating from Upstream Dispatcharr
 

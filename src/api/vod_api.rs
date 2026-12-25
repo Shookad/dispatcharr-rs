@@ -16,7 +16,28 @@ pub struct VodQuery {
     pub page: Option<i64>,
     pub page_size: Option<i64>,
     pub search: Option<String>,
-    pub category: Option<i64>,
+    /// Category ID or exact category name.
+    pub category: Option<String>,
+}
+
+/// Append search/category filters for `vod_movie` / `vod_series`.
+fn push_vod_filters(qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>, q: &VodQuery) {
+    qb.push(" WHERE 1=1");
+    if let Some(search) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND name LIKE ").push_bind(format!("%{search}%"));
+    }
+    if let Some(cat) = q.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match cat.parse::<i64>() {
+            Ok(id) => {
+                qb.push(" AND category_id = ").push_bind(id);
+            }
+            Err(_) => {
+                qb.push(" AND category_id IN (SELECT id FROM vod_vodcategory WHERE name = ")
+                    .push_bind(cat.to_string())
+                    .push(")");
+            }
+        }
+    }
 }
 
 fn paginated(count: i64, page: i64, page_size: i64, results: Vec<Value>) -> Value {
@@ -57,12 +78,13 @@ pub async fn list_movies(
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 5000);
     let offset = (page - 1) * page_size;
-    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM vod_movie")
-        .fetch_one(&state.db).await.unwrap_or((0,));
-    let rows = sqlx::query(
-        "SELECT id, name, url, category_id, m3u_account_id, stream_id, logo_url, is_adult, custom_properties FROM vod_movie ORDER BY id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(page_size).bind(offset).fetch_all(&state.db).await.unwrap_or_default();
+    let mut count_qb = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM vod_movie");
+    push_vod_filters(&mut count_qb, &q);
+    let total: (i64,) = count_qb.build_query_as().fetch_one(&state.db).await.unwrap_or((0,));
+    let mut qb = sqlx::QueryBuilder::new("SELECT id, name, url, category_id, m3u_account_id, stream_id, logo_url, is_adult, custom_properties FROM vod_movie");
+    push_vod_filters(&mut qb, &q);
+    qb.push(" ORDER BY id DESC LIMIT ").push_bind(page_size).push(" OFFSET ").push_bind(offset);
+    let rows = qb.build().fetch_all(&state.db).await.unwrap_or_default();
     let items: Vec<Value> = rows.into_iter().map(|r| {
         let cp: String = r.get("custom_properties");
         json!({
@@ -88,12 +110,13 @@ pub async fn list_series(
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 5000);
     let offset = (page - 1) * page_size;
-    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM vod_series")
-        .fetch_one(&state.db).await.unwrap_or((0,));
-    let rows = sqlx::query(
-        "SELECT id, name, category_id, m3u_account_id, series_id, logo_url, is_adult, custom_properties FROM vod_series ORDER BY id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(page_size).bind(offset).fetch_all(&state.db).await.unwrap_or_default();
+    let mut count_qb = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM vod_series");
+    push_vod_filters(&mut count_qb, &q);
+    let total: (i64,) = count_qb.build_query_as().fetch_one(&state.db).await.unwrap_or((0,));
+    let mut qb = sqlx::QueryBuilder::new("SELECT id, name, category_id, m3u_account_id, series_id, logo_url, is_adult, custom_properties FROM vod_series");
+    push_vod_filters(&mut qb, &q);
+    qb.push(" ORDER BY id DESC LIMIT ").push_bind(page_size).push(" OFFSET ").push_bind(offset);
+    let rows = qb.build().fetch_all(&state.db).await.unwrap_or_default();
     let items: Vec<Value> = rows.into_iter().map(|r| {
         let cp: String = r.get("custom_properties");
         json!({
