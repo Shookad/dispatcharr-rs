@@ -34,3 +34,9 @@
   - Image size: **4.02 GB → 231 MB** (`61.5 MB` compressed, with `ffmpeg 6.1.2`) — **94.3% smaller**.
   - Live RAM: **1.403 GiB → 3.32 MiB** idle (`12.6 MiB` under lineup load) — **>99% less RAM**.
   - Root disk (`/`): **90% (2.9 GB free) → 79% (6.1 GB free)**.
+
+## 2026-12-25: Feature Parity With the Original
+
+- Rewrote the API, playlist import, guide, proxy, recording, films and scheduler code; every action of the web UI now has a working route.
+- The database is upgraded in place at the next start (existing channels, users and settings are kept).
+- Added `tests/e2e/run.py`, which checks a real server against a made-up provider.

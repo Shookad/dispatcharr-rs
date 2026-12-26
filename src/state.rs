@@ -3,23 +3,25 @@ use ipnet::IpNet;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicU64, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Mutex, RwLock, Semaphore};
 
 use crate::auth::AuthUser;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ActiveViewer {
     pub client_id: String,
     pub channel_id: i64,
-    pub stream_id: Option<i64>,
-    pub m3u_profile_id: Option<i64>,
     pub user_id: Option<i64>,
     pub client_ip: String,
     pub user_agent: String,
     pub started_at: i64,
-    pub bytes_sent: Arc<std::sync::atomic::AtomicU64>,
+    pub bytes_sent: Arc<AtomicU64>,
+    pub output_format: &'static str,
+    pub output_profile_id: Option<i64>,
+    /// Set to `true` to disconnect this viewer.
+    pub kick: Arc<watch::Sender<bool>>,
 }
 
 #[derive(Clone)]
@@ -28,13 +30,50 @@ pub struct HlsSession {
     pub last_access: Arc<std::sync::atomic::AtomicI64>,
 }
 
+/// The stream a channel is playing right now.
+#[derive(Clone)]
+pub struct Current {
+    pub stream_id: i64,
+    pub stream_name: String,
+    pub url: String,
+    /// The account profile whose connection it uses.
+    pub slot: i64,
+    pub account: String,
+    pub provider_profile: String,
+    pub stream_profile: String,
+    pub since: Instant,
+}
+
 /// One upstream connection for a channel, fanned out to every viewer.
 pub struct ChannelBroadcast {
     pub tx: broadcast::Sender<bytes::Bytes>,
-    pub stream_id: i64,
     pub content_type: String,
     /// Set to `true` to stop the upstream pump (and with it every viewer).
     pub stop: watch::Sender<bool>,
+    /// Asks the pump to continue with another stream of the channel.
+    pub switch: tokio::sync::mpsc::Sender<i64>,
+    pub uuid: String,
+    pub name: String,
+    pub logo_id: Value,
+    pub started_at: i64,
+    pub bytes: AtomicU64,
+    pub now: std::sync::RwLock<Current>,
+}
+
+impl ChannelBroadcast {
+    pub fn push(&self, b: bytes::Bytes) {
+        self.bytes.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.tx.send(b);
+    }
+    pub fn current(&self) -> Current {
+        self.now.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn set(&self, c: Current) {
+        *self.now.write().unwrap_or_else(|e| e.into_inner()) = c;
+    }
+    pub fn set_slot(&self, slot: i64) {
+        self.now.write().unwrap_or_else(|e| e.into_inner()).slot = slot;
+    }
 }
 
 #[derive(Clone)]
@@ -52,7 +91,7 @@ pub struct AppState {
     pub port: u16,
     /// Proxies whose `X-Forwarded-For` header is believed.
     pub trusted_proxies: Arc<Vec<IpNet>>,
-    /// Active upstream connection count per M3U account ID.
+    /// Active provider connections per M3U account profile.
     pub profile_slots: Arc<DashMap<i64, usize>>,
     /// Active client sessions keyed by client_id.
     pub active_viewers: Arc<DashMap<String, ActiveViewer>>,
@@ -77,6 +116,20 @@ pub struct AppState {
     pub download_tokens: Arc<DashMap<String, (String, Instant)>>,
     /// Short-lived cache of the `network_access` setting.
     pub network_access: Arc<RwLock<Option<CachedSetting>>>,
+    /// Films, episodes and catch-up being watched.
+    pub relays: Arc<DashMap<String, Arc<crate::relay::Relay>>>,
+    /// Names of background jobs that are running, so none runs twice.
+    pub busy: Arc<DashMap<String, ()>>,
+    /// Background tasks the UI polls: id -> (token, state).
+    pub tasks: Arc<DashMap<String, (String, Value)>>,
+}
+
+/// Marks a job as running until it is dropped.
+pub struct Busy(Arc<DashMap<String, ()>>, String);
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
 }
 
 pub const XC_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -119,16 +172,28 @@ impl AppState {
             auth_failures: Arc::new(DashMap::new()),
             download_tokens: Arc::new(DashMap::new()),
             network_access: Arc::new(RwLock::new(None)),
+            relays: Arc::new(DashMap::new()),
+            busy: Arc::new(DashMap::new()),
+            tasks: Arc::new(DashMap::new()),
         }
     }
 
+    /// Send an event to the web UI, which reads the type from inside `data`.
     pub fn emit_ws_event(&self, event_type: &str, payload: Value) {
-        let msg = serde_json::json!({
-            "type": event_type,
-            "data": payload,
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-        });
-        let _ = self.ws_tx.send(msg);
+        let mut data = if payload.is_object() { payload } else { serde_json::json!({ "value": payload }) };
+        data["type"] = Value::String(event_type.to_string());
+        let _ = self.ws_tx.send(serde_json::json!({ "type": "update", "data": data }));
+    }
+
+    /// `None` when a job with this name is already running.
+    pub fn begin(&self, name: &str) -> Option<Busy> {
+        self.busy.insert(name.to_string(), ()).is_none().then(|| Busy(self.busy.clone(), name.to_string()))
+    }
+
+    /// Start a write transaction. Taking the write lock up front lets SQLite
+    /// wait for other writers instead of failing half-way with "locked".
+    pub async fn write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+        self.db.begin_with("BEGIN IMMEDIATE").await
     }
 
     /// Reserve one upstream connection on an M3U account. `max_streams <= 0` means unlimited.

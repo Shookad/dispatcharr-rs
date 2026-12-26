@@ -26,14 +26,16 @@ pub enum ApiAccess {
 }
 
 pub fn classify(path: &str) -> AccessCategory {
-    if path.starts_with("/output") || path.starts_with("/hdhr/") {
+    if path.starts_with("/output") || path == "/hdhr" || path.starts_with("/hdhr/") {
         AccessCategory::M3uEpg
     } else if path.starts_with("/proxy/")
-        || (path.starts_with("/api/channels/recordings/") && path.contains("/hls/"))
+        || (path.starts_with("/api/channels/recordings/") && (path.contains("/hls/") || path.ends_with("/file/")))
     {
         AccessCategory::Streams
     } else if matches!(path, "/get.php" | "/xmltv.php" | "/player_api.php" | "/panel_api.php")
         || path.starts_with("/live/")
+        || path.starts_with("/timeshift/")
+        || path == "/streaming/timeshift.php"
         || path.starts_with("/movie/")
         || path.starts_with("/series/")
     {
@@ -58,8 +60,13 @@ pub fn api_access(method: &Method, path: &str) -> ApiAccess {
             | "/api/accounts/token"
             | "/api/accounts/token/refresh"
             | "/api/accounts/initialize-superuser"
+            | "/api/accounts/auth/proxy-login"
             | "/api/core/version"
-    ) || (p.starts_with("/api/backups/") && p.ends_with("/download") && is_read)
+    ) || (p.starts_with("/api/backups/status/") && is_read)
+        // Checks `?token=` itself, because a <video> element sends no headers.
+        || (p.starts_with("/api/channels/recordings/") && p.ends_with("/file") && is_read)
+        || (p.starts_with("/api/vod/vodlogos/") && p.ends_with("/cache") && is_read)
+        || (p.starts_with("/api/backups/") && p.ends_with("/download") && is_read)
         || (p.starts_with("/api/channels/logos/") && p.ends_with("/cache") && is_read)
     {
         return ApiAccess::Public;
@@ -70,6 +77,13 @@ pub fn api_access(method: &Method, path: &str) -> ApiAccess {
         || p.starts_with("/api/accounts/users/me")
         || p.starts_with("/api/accounts/api-keys")
         || p.starts_with("/api/catchup/")
+    {
+        return ApiAccess::Authenticated;
+    }
+
+    // Lookups that are sent as POST only because of their long lists.
+    if matches!(p, "/api/epg/current-programs" | "/api/channels/channels/by-uuids" | "/api/channels/streams/by-ids")
+        || (p.starts_with("/api/core/notifications/") && (p.ends_with("/dismiss") || p.ends_with("/dismiss-all")))
     {
         return ApiAccess::Authenticated;
     }

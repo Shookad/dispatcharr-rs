@@ -48,12 +48,6 @@ pub fn parse_m3u_hash_keys(value: Option<&str>, strict: bool) -> Result<Vec<Stri
     Ok(keys)
 }
 
-/// Translate JS-style `$1`/`$2` backreferences to `\1`/`\2`.
-pub fn convert_js_numbered_backreferences(replacement: &str) -> String {
-    let re = Regex::new(r"\$(\d+)").expect("valid regex");
-    re.replace_all(replacement, r"\$1").to_string()
-}
-
 /// Return true when a provider adult flag is 1 or "1".
 pub fn parse_is_adult(value: Option<&Value>) -> bool {
     match value {
@@ -224,6 +218,7 @@ pub fn parse_m3u_playlist(content: &str) -> Vec<ParsedM3uEntry> {
     let mut current_chno: Option<f64> = None;
     let mut current_catchup = false;
     let mut current_catchup_days: Option<i64> = None;
+    let mut extra = serde_json::Map::new();
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -238,6 +233,7 @@ pub fn parse_m3u_playlist(content: &str) -> Vec<ParsedM3uEntry> {
             current_chno = None;
             current_catchup = false;
             current_catchup_days = None;
+            extra.clear();
 
             // Split metadata and display title on the last comma outside quotes.
             let (meta_part, title_part) = split_extinf_title(rest);
@@ -258,13 +254,16 @@ pub fn parse_m3u_playlist(content: &str) -> Vec<ParsedM3uEntry> {
                         current_chno = val.parse::<f64>().ok();
                     }
                     "catchup" => {
-                        current_catchup = true;
+                        current_catchup = !matches!(val.to_ascii_lowercase().as_str(), "0" | "none" | "false");
+                        extra.insert(key, val.into());
                     }
                     "catchup-days" => {
                         current_catchup_days = val.parse::<i64>().ok();
-                        current_catchup = true;
+                        current_catchup = current_catchup_days != Some(0);
                     }
-                    _ => {}
+                    _ => {
+                        extra.insert(key, val.into());
+                    }
                 }
             }
             continue;
@@ -297,7 +296,7 @@ pub fn parse_m3u_playlist(content: &str) -> Vec<ParsedM3uEntry> {
             channel_number: current_chno.take(),
             is_catchup: current_catchup,
             catchup_days: current_catchup_days.take(),
-            custom_properties: serde_json::json!({}),
+            custom_properties: serde_json::Value::Object(std::mem::take(&mut extra)),
         });
         current_catchup = false;
     }
