@@ -82,6 +82,8 @@ impl Index {
         self.all
             .iter()
             .filter(|e| e.digits == d && e.norm.len().abs_diff(n.len()) * 3 <= n.len().max(e.norm.len()))
+            // Jaro-Winkler favours a shared beginning ("Trace Naija" / "Trace Latina").
+            .filter(|e| strsim::normalized_levenshtein(&e.norm, &n) >= 0.85)
             .map(|e| (strsim::jaro_winkler(&e.norm, &n), e.id))
             .filter(|(s, _)| *s >= MIN_SCORE)
             .max_by(|a, b| a.0.total_cmp(&b.0))
@@ -171,5 +173,7 @@ mod tests {
         assert_eq!(ix.find("", "ESPN 3", &ig), None);
         assert_eq!(ix.find("", "Discovry", &ig), Some(3));
         assert_eq!(ix.find("", "Cooking", &ig), None);
+        let ix = Index::new(&[json!({"id":1,"tvg_id":"a","name":"Trace Latina"})], &ig);
+        assert_eq!(ix.find("", "Trace Naija", &ig), None);
     }
 }
