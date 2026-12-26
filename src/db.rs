@@ -3,13 +3,44 @@ use sqlx::SqlitePool;
 use std::path::Path;
 use std::str::FromStr;
 
-pub async fn init_db(data_dir: &Path) -> Result<SqlitePool, sqlx::Error> {
+pub const PENDING_RESTORE: &str = "dispatcharr.db.restore-pending";
+
+/// Swap in a staged backup before the pool opens. The old database and its
+/// WAL/SHM files are kept side by side with a `.pre-restore-<time>` suffix.
+fn apply_pending_restore(data_dir: &Path, db_path: &Path) {
+    let pending = data_dir.join(PENDING_RESTORE);
+    if !pending.exists() {
+        return;
+    }
+    let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+    for suffix in ["", "-wal", "-shm"] {
+        let cur = data_dir.join(format!("dispatcharr.db{suffix}"));
+        if cur.exists() {
+            let keep = data_dir.join(format!("dispatcharr.db.pre-restore-{ts}{suffix}"));
+            if let Err(e) = std::fs::rename(&cur, &keep) {
+                tracing::error!("restore: could not move {cur:?} aside: {e}; restore skipped");
+                return;
+            }
+        }
+    }
+    match std::fs::rename(&pending, db_path) {
+        Ok(_) => tracing::warn!("restore: database replaced from staged backup (previous kept as pre-restore-{ts})"),
+        Err(e) => tracing::error!("restore: failed to move staged backup into place: {e}"),
+    }
+}
+
+/// `apply_restore` must be true only for the server process: the CLI runs next to
+/// a live server (e.g. `docker exec`) and must never swap the database file.
+pub async fn init_db(data_dir: &Path, apply_restore: bool) -> Result<SqlitePool, sqlx::Error> {
     std::fs::create_dir_all(data_dir).ok();
     for sub in ["db", "m3us", "epgs", "logos", "recordings", "backups", "logs", "plugins", "uploads/m3us", "uploads/epgs"] {
         std::fs::create_dir_all(data_dir.join(sub)).ok();
     }
 
     let db_path = data_dir.join("dispatcharr.db");
+    if apply_restore {
+        apply_pending_restore(data_dir, &db_path);
+    }
     let dsn = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
     let opts = SqliteConnectOptions::from_str(&dsn)?
         .create_if_missing(true)

@@ -1,5 +1,14 @@
 # Worklog — dispatcharr-rs
 
+## 2026-12-25 — Security hardening (`fix/security-hardening`)
+
+- Backups: authenticated one-time download tokens (previously anyone could download backups), `VACUUM INTO` snapshots, restore staged until restart.
+- Auth: admin checks on writes and secret reads, access-only JWTs, bounded off-runtime PBKDF2, failed-login lockout, XC password support with a 5-minute cache, race-free first-run setup.
+- Network access: upstream-compatible `network_access` policy with trusted-proxy `X-Forwarded-For`; numeric stream IDs limited to private networks; WebSocket auth; permissive CORS removed.
+- Proxy: one shared upstream per channel, `max_streams` enforced, viewer cleanup on disconnect, working stop, UUID stream URLs (fixes UI preview), HLS cap and de-duplication, HLS fed from the shared stream, safe FFmpeg argument substitution.
+- Fixes: stream/VOD list filters, log viewer for `*.log` names, `/api/core/logs/<name>/download/`, XC `get.php` emits `/live/` URLs, `https` links behind a TLS proxy.
+- `set-password` CLI. 22 unit tests plus an end-to-end run against a fake provider.
+
 ## 2026-12-25 — `v0.35.1` (Initial Rust Rewrite, Parity, Workers & Live Migration)
 
 - **Analysis & Design:** Inspected `ct105` (`192.168.3.217`) disk/RAM usage (30 GB `/` at 90%, `dispatcharr` consuming **4.02 GB** image and **1.403 GiB** RAM).

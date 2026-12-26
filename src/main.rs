@@ -2,17 +2,20 @@ mod api;
 mod auth;
 mod core_logic;
 mod db;
+mod gate;
+mod net;
 mod state;
 mod static_ui;
 mod workers;
 
 use axum::{
+    middleware,
     routing::{delete, get, patch, post},
     Router,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 use crate::api::{
     channels_api, core_api, dvr_api, epg_api, hdhr_api, m3u_api, output_api,
@@ -37,12 +40,20 @@ async fn main() {
         std::env::var("DISPATCHARR_DATA_DIR").unwrap_or_else(|_| "/data".to_string()),
     );
 
-    let pool = db::init_db(&data_dir)
+    // CLI: `dispatcharr-rs set-password <username> [--create-admin]`
+    let args: Vec<String> = std::env::args().collect();
+    let is_cli = args.get(1).map(String::as_str) == Some("set-password");
+
+    let pool = db::init_db(&data_dir, !is_cli)
         .await
         .expect("Failed to initialize SQLite database");
 
+    if is_cli {
+        std::process::exit(cli_set_password(&pool, &args[2..]).await);
+    }
+
     let jwt_secret = load_or_create_jwt_secret(&data_dir);
-    let state = AppState::new(pool, data_dir, jwt_secret);
+    let state = AppState::new(pool, data_dir, jwt_secret, port);
 
     // Background workers: DVR FFmpeg recorder, XC VOD sync, and periodic M3U refresh
     workers::spawn_all(state.clone());
@@ -74,7 +85,75 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Failed to bind port");
-    axum::serve(listener, app).await.expect("Server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("Server error");
+}
+
+/// Set (or create) a user's password from the terminal, without it ever
+/// appearing in shell history, process lists or the API.
+async fn cli_set_password(pool: &sqlx::SqlitePool, args: &[String]) -> i32 {
+    use std::io::{BufRead, IsTerminal};
+    let Some(username) = args.first() else {
+        eprintln!("usage: dispatcharr-rs set-password <username> [--create-admin]");
+        return 2;
+    };
+    let create_admin = args.iter().any(|a| a == "--create-admin");
+
+    let password = if std::io::stdin().is_terminal() {
+        let a = rpassword::prompt_password(format!("New password for {username}: ")).unwrap_or_default();
+        let b = rpassword::prompt_password("Repeat password: ").unwrap_or_default();
+        if a != b {
+            eprintln!("Passwords do not match.");
+            return 1;
+        }
+        a
+    } else {
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        line.trim_end_matches(['\r', '\n']).to_string()
+    };
+    if password.len() < 8 {
+        eprintln!("Password must be at least 8 characters.");
+        return 1;
+    }
+
+    let hashed = auth::hash_django_password(&password);
+    let updated = sqlx::query("UPDATE accounts_user SET password = ? WHERE username = ?")
+        .bind(&hashed)
+        .bind(username)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected())
+        .unwrap_or(0);
+    if updated == 1 {
+        println!("Password updated for {username}. Existing sessions stay valid until their tokens expire.");
+        return 0;
+    }
+    if !create_admin {
+        eprintln!("No user named {username}. Pass --create-admin to create it as an admin.");
+        return 1;
+    }
+    match sqlx::query(
+        "INSERT INTO accounts_user (username, password, is_superuser, is_staff, is_active, user_level) VALUES (?, ?, 1, 1, 1, 10)",
+    )
+    .bind(username)
+    .bind(&hashed)
+    .execute(pool)
+    .await
+    {
+        Ok(_) => {
+            println!("Created admin user {username}.");
+            0
+        }
+        Err(e) => {
+            eprintln!("Could not create user: {e}");
+            1
+        }
+    }
 }
 
 fn load_or_create_jwt_secret(data_dir: &PathBuf) -> String {
@@ -141,6 +220,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/timezones/", get(core_api::list_timezones))
         .route("/logs/", get(core_api::list_log_files))
         .route("/logs/{name}/", get(core_api::get_log_file))
+        .route("/logs/{name}/download/", get(core_api::get_log_file))
         .route("/rehash-streams/", post(core_api::rehash_streams));
 
     let api_m3u = Router::new()
@@ -313,8 +393,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/", get(proxy_api::ws_handler))
         // Embedded React SPA
         .fallback(static_ui::serve_static_or_spa)
+        .layer(middleware::from_fn_with_state(state.clone(), gate::gatekeeper))
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

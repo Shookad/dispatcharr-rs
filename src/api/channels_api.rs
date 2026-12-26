@@ -17,8 +17,51 @@ pub struct PaginationQuery {
     pub page_size: Option<i64>,
     pub search: Option<String>,
     pub no_pagination: Option<String>,
-    pub channel_group: Option<i64>,
-    pub m3u_account: Option<i64>,
+    /// Comma-separated group names or IDs (the web UI sends names).
+    pub channel_group: Option<String>,
+    /// Comma-separated M3U account IDs.
+    pub m3u_account: Option<String>,
+}
+
+/// Append `WHERE` filters for the stream list (search, group, M3U account).
+fn push_stream_filters(qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>, q: &PaginationQuery) {
+    qb.push(" WHERE 1=1");
+    if let Some(search) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND name LIKE ").push_bind(format!("%{search}%"));
+    }
+    if let Some(groups) = q.channel_group.as_deref().filter(|s| !s.trim().is_empty()) {
+        let items: Vec<&str> = groups.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let (ids, names): (Vec<&str>, Vec<&str>) = items.iter().partition(|s| s.parse::<i64>().is_ok());
+        qb.push(" AND (0");
+        if !ids.is_empty() {
+            qb.push(" OR channel_group_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in &ids {
+                sep.push_bind(id.parse::<i64>().unwrap_or(-1));
+            }
+            qb.push(")");
+        }
+        if !names.is_empty() {
+            qb.push(" OR channel_group_id IN (SELECT id FROM channels_channelgroup WHERE name IN (");
+            let mut sep = qb.separated(", ");
+            for n in &names {
+                sep.push_bind(n.to_string());
+            }
+            qb.push("))");
+        }
+        qb.push(")");
+    }
+    if let Some(accts) = q.m3u_account.as_deref() {
+        let ids: Vec<i64> = accts.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if !ids.is_empty() {
+            qb.push(" AND m3u_account_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in ids {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+        }
+    }
 }
 
 fn paginated_response(
@@ -372,48 +415,20 @@ pub async fn list_streams(
     let page_size = q.page_size.unwrap_or(50).clamp(1, 10000);
     let offset = (page - 1) * page_size;
 
-    let search_like = q
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{s}%"));
-
-    let total: (i64,) = if let Some(ref like) = search_like {
-        sqlx::query_as("SELECT COUNT(*) FROM channels_stream WHERE name LIKE ?")
-            .bind(like)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or((0,))
-    } else {
-        sqlx::query_as("SELECT COUNT(*) FROM channels_stream")
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or((0,))
-    };
-
-    let rows = if let Some(ref like) = search_like {
-        sqlx::query(
-            "SELECT id, name, url, m3u_account_id, logo_url, tvg_id, current_viewers, channel_group_id, stream_profile_id, is_custom, is_catchup, catchup_days, is_adult
-             FROM channels_stream WHERE name LIKE ? ORDER BY id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(like)
-        .bind(page_size)
-        .bind(offset)
-        .fetch_all(&state.db)
+    let mut count_qb = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM channels_stream");
+    push_stream_filters(&mut count_qb, &q);
+    let total: (i64,) = count_qb
+        .build_query_as()
+        .fetch_one(&state.db)
         .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query(
-            "SELECT id, name, url, m3u_account_id, logo_url, tvg_id, current_viewers, channel_group_id, stream_profile_id, is_custom, is_catchup, catchup_days, is_adult
-             FROM channels_stream ORDER BY id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(page_size)
-        .bind(offset)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-    };
+        .unwrap_or((0,));
+
+    let mut qb = sqlx::QueryBuilder::new(
+        "SELECT id, name, url, m3u_account_id, logo_url, tvg_id, current_viewers, channel_group_id, stream_profile_id, is_custom, is_catchup, catchup_days, is_adult FROM channels_stream",
+    );
+    push_stream_filters(&mut qb, &q);
+    qb.push(" ORDER BY id DESC LIMIT ").push_bind(page_size).push(" OFFSET ").push_bind(offset);
+    let rows = qb.build().fetch_all(&state.db).await.unwrap_or_default();
 
     let items: Vec<Value> = rows.into_iter().map(|r| stream_row_to_json(&r)).collect();
     Json(paginated_response(total.0, page, page_size, items))

@@ -140,7 +140,7 @@ async fn lineup_inner(
     _channel_profile: Option<String>,
 ) -> impl IntoResponse {
     let rows = sqlx::query(
-        "SELECT id, channel_number, name FROM channels_channel ORDER BY channel_number, id",
+        "SELECT id, uuid, channel_number, name FROM channels_channel ORDER BY channel_number, id",
     )
     .fetch_all(&state.db)
     .await
@@ -156,7 +156,7 @@ async fn lineup_inner(
             json!({
                 "GuideNumber": guide_num,
                 "GuideName": name,
-                "URL": format!("http://{}/proxy/ts/stream/{}", host, id)
+                "URL": format!("http://{}/proxy/ts/stream/{}", host, r.get::<String, _>("uuid"))
             })
         })
         .collect();

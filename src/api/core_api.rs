@@ -84,6 +84,9 @@ pub async fn update_setting(
     .bind(&serialized)
     .execute(&state.db)
     .await;
+    if key == "network_access" {
+        state.invalidate_network_access();
+    }
     Json(json!({"key": key, "value": payload.value}))
 }
 
@@ -324,8 +327,15 @@ pub async fn get_log_file(
     _auth: AuthUser,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    let safe_name = name.replace(['/', '\\', '.'], "_");
-    let path = state.data_dir.join("logs").join(safe_name);
+    // Allow normal log file names (app.log, app.log.1) but nothing that can leave the logs dir.
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains("..")
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid log file name").into_response();
+    }
+    let path = state.data_dir.join("logs").join(&name);
     match std::fs::read_to_string(path) {
         Ok(content) => (StatusCode::OK, content).into_response(),
         Err(_) => (StatusCode::NOT_FOUND, "Log file not found").into_response(),

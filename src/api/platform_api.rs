@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::IntoResponse,
     Json,
@@ -31,24 +31,66 @@ pub async fn list_backups(State(state): State<AppState>, _auth: AuthUser) -> imp
     Json(items)
 }
 
+/// Accept only plain file names inside the backups directory.
+pub fn valid_backup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 pub async fn create_backup(State(state): State<AppState>, _auth: AuthUser) -> impl IntoResponse {
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let fname = format!("dispatcharr_backup_{ts}.db");
-    let src = state.data_dir.join("dispatcharr.db");
-    let dst = state.data_dir.join("backups").join(&fname);
-    let _ = std::fs::create_dir_all(state.data_dir.join("backups"));
-    match std::fs::copy(&src, &dst) {
-        Ok(bytes) => (StatusCode::CREATED, Json(json!({"filename": fname, "size": bytes, "status": "completed"}))).into_response(),
+    let dir = state.data_dir.join("backups");
+    let _ = std::fs::create_dir_all(&dir);
+    let dst = dir.join(&fname);
+    // VACUUM INTO writes a transactionally consistent snapshot, including pages
+    // still in the WAL file (a plain file copy of the main database misses them).
+    match sqlx::query("VACUUM INTO ?")
+        .bind(dst.to_string_lossy().to_string())
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            (StatusCode::CREATED, Json(json!({"filename": fname, "size": size, "status": "completed"}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    pub token: Option<String>,
+}
+
+/// Download a backup. Requires the one-time token from `download-token/`
+/// (what the web UI uses), or an admin API key / access token.
 pub async fn download_backup(
     State(state): State<AppState>,
     Path(filename): Path<String>,
+    Query(q): Query<DownloadQuery>,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+    if !valid_backup_name(&filename) {
         return (StatusCode::BAD_REQUEST, "Invalid filename").into_response();
+    }
+    let token_ok = q
+        .token
+        .as_deref()
+        .and_then(|t| state.download_tokens.remove(t))
+        .map(|(_, (fname, expires))| fname == filename && std::time::Instant::now() < expires)
+        .unwrap_or(false);
+    if !token_ok {
+        let (mut parts, _) = axum::http::Request::new(()).into_parts();
+        parts.headers = headers;
+        match crate::auth::authenticate_parts(&parts, &state).await {
+            Some(u) if u.is_admin() => {}
+            _ => return (StatusCode::UNAUTHORIZED, "Invalid or expired download token").into_response(),
+        }
     }
     let path = state.data_dir.join("backups").join(&filename);
     match tokio::fs::read(&path).await {
@@ -70,26 +112,46 @@ pub async fn delete_backup(
     _auth: AuthUser,
     Path(filename): Path<String>,
 ) -> impl IntoResponse {
-    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+    if !valid_backup_name(&filename) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid filename"}))).into_response();
     }
-    let _ = std::fs::remove_file(state.data_dir.join("backups").join(&filename));
-    (StatusCode::OK, Json(json!({"status": "deleted"}))).into_response()
+    match std::fs::remove_file(state.data_dir.join("backups").join(&filename)) {
+        Ok(_) => (StatusCode::OK, Json(json!({"status": "deleted"}))).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({"error": "Backup not found"}))).into_response(),
+    }
 }
 
+/// Stage a backup for restore. The swap happens at the next start-up, before
+/// the database is opened, so the live connection pool never sees the file change.
 pub async fn restore_backup(
     State(state): State<AppState>,
     _auth: AuthUser,
     Path(filename): Path<String>,
 ) -> impl IntoResponse {
-    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+    if !valid_backup_name(&filename) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid filename"}))).into_response();
     }
     let src = state.data_dir.join("backups").join(&filename);
-    let dst = state.data_dir.join("dispatcharr.db");
-    match std::fs::copy(&src, &dst) {
-        Ok(_) => (StatusCode::OK, Json(json!({"status": "restored", "note": "Restart container to reload DB handle"}))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    let mut header = [0u8; 16];
+    let is_sqlite = std::fs::File::open(&src)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .map(|_| &header == b"SQLite format 3\0")
+        .unwrap_or(false);
+    if !is_sqlite {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Only dispatcharr-rs SQLite backups (.db) can be restored. Upstream .zip backups must be migrated with scripts/migrate_pg_to_sqlite.py."})),
+        )
+            .into_response();
+    }
+    let pending = state.data_dir.join(crate::db::PENDING_RESTORE);
+    match std::fs::copy(&src, &pending) {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({"status": "staged", "note": "Restart the container to complete the restore. The current database is kept as dispatcharr.db.pre-restore-<time>."})),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 
@@ -130,8 +192,23 @@ pub async fn update_backup_schedule(
     Json(json!({"enabled": p.enabled, "cron": p.cron, "retain_count": p.retain_count}))
 }
 
-pub async fn download_token(_auth: AuthUser, Path(filename): Path<String>) -> impl IntoResponse {
-    Json(json!({"token": uuid::Uuid::new_v4().to_string(), "filename": filename}))
+/// Issue a one-time token, valid for 60 seconds, for downloading one backup file.
+pub async fn download_token(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(filename): Path<String>,
+) -> impl IntoResponse {
+    if !valid_backup_name(&filename) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid filename"}))).into_response();
+    }
+    let now = std::time::Instant::now();
+    state.download_tokens.retain(|_, v| v.1 > now);
+    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    state.download_tokens.insert(
+        token.clone(),
+        (filename.clone(), now + std::time::Duration::from_secs(60)),
+    );
+    Json(json!({"token": token, "filename": filename})).into_response()
 }
 
 // ─── CONNECT (WEBHOOKS / INTEGRATIONS) ───────────────────────────────────────
@@ -305,4 +382,20 @@ pub async fn catchup_stats(State(state): State<AppState>, _auth: AuthUser) -> im
     let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM timeshift_session")
         .fetch_one(&state.db).await.unwrap_or((0,));
     Json(json!({"active_sessions": count.0, "sessions": []}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_backup_name;
+
+    #[test]
+    fn backup_names() {
+        assert!(valid_backup_name("dispatcharr_backup_20261225_101010.db"));
+        assert!(valid_backup_name("dispatcharr-backup-2026.11.04.03.00.00.zip"));
+        assert!(!valid_backup_name("../dispatcharr.db"));
+        assert!(!valid_backup_name("a/b.db"));
+        assert!(!valid_backup_name(".hidden"));
+        assert!(!valid_backup_name(""));
+        assert!(!valid_backup_name("x%2f..db"));
+    }
 }
