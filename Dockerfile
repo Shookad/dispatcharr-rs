@@ -1,10 +1,10 @@
 FROM rust:alpine AS builder
 RUN apk add --no-cache musl-dev pkgconfig
 WORKDIR /app
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY static ./static
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata ffmpeg

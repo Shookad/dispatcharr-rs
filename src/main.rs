@@ -2,35 +2,44 @@ mod api;
 mod auth;
 mod core_logic;
 mod db;
+mod dvr;
+mod epg_import;
+mod events;
 mod gate;
+mod m3u_refresh;
 mod net;
+mod provider;
+mod relay;
+mod schedule;
+mod settings;
+mod sqlj;
 mod state;
 mod static_ui;
+mod vod_sync;
 mod workers;
+mod xmltv;
 
 use axum::{
+    extract::DefaultBodyLimit,
     middleware,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tower_http::{compression::CompressionLayer, trace::TraceLayer};
+use tower_http::{
+    compression::{predicate::{DefaultPredicate, NotForContentType, Predicate}, CompressionLayer},
+    trace::TraceLayer,
+};
 
 use crate::api::{
-    channels_api, core_api, dvr_api, epg_api, hdhr_api, m3u_api, output_api,
-    platform_api, proxy_api, vod_api,
+    accounts_api as users, channels_api as ch, core_api as core, dvr_api as rec, epg_api as epg, groups_api as grp, hdhr_api, m3u_api as m3u, output_api as out, platform_api as plat, proxy_api as proxy,
+    streams_api as st, vod_api as vod,
 };
 use crate::state::AppState;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "dispatcharr_rs=info,tower_http=info".into()),
-        )
-        .init();
-
     let port: u16 = std::env::var("DISPATCHARR_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -44,6 +53,12 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_cli = args.get(1).map(String::as_str) == Some("set-password");
 
+    let log = LogFile::default();
+    init_logging(if is_cli { None } else { Some(log.clone()) });
+    if !is_cli {
+        log.open(&data_dir);
+    }
+
     let pool = db::init_db(&data_dir, !is_cli)
         .await
         .expect("Failed to initialize SQLite database");
@@ -55,28 +70,8 @@ async fn main() {
     let jwt_secret = load_or_create_jwt_secret(&data_dir);
     let state = AppState::new(pool, data_dir, jwt_secret, port);
 
-    // Background workers: DVR FFmpeg recorder, XC VOD sync, and periodic M3U refresh
     workers::spawn_all(state.clone());
-    let sched_state = state.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-        loop {
-            interval.tick().await;
-            if let Ok(ids) = sqlx::query_as::<_, (i64,)>(
-                "SELECT id FROM m3u_m3uaccount WHERE is_active = 1 AND locked = 0 AND refresh_interval > 0 AND (updated_at IS NULL OR datetime(updated_at, '+' || refresh_interval || ' hours') <= datetime('now'))",
-            )
-            .fetch_all(&sched_state.db)
-            .await
-            {
-                for (id,) in ids {
-                    let st = sched_state.clone();
-                    tokio::spawn(async move {
-                        let _ = m3u_api::refresh_single_account_inner(&st, id).await;
-                    });
-                }
-            }
-        }
-    });
+    tokio::spawn(log.keep_small(state.clone()));
 
     let app = build_router(state);
 
@@ -91,6 +86,61 @@ async fn main() {
     )
     .await
     .expect("Server error");
+}
+
+/// Log lines go to the console and to `<data>/logs/dispatcharr.log`, which the
+/// web UI shows.
+#[derive(Clone, Default)]
+struct LogFile(std::sync::Arc<std::sync::Mutex<Option<(PathBuf, std::fs::File)>>>);
+
+impl LogFile {
+    fn open(&self, data: &std::path::Path) {
+        let dir = data.join("logs");
+        let path = dir.join("dispatcharr.log");
+        let file = std::fs::create_dir_all(&dir).and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(&path));
+        match file {
+            Ok(f) => *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, f)),
+            Err(e) => eprintln!("No log file: {e}"),
+        }
+    }
+
+    /// Start a new file once the current one reaches the configured size.
+    async fn keep_small(self, state: AppState) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let set = settings::group(&state, "system_settings").await;
+            let max = sqlj::as_int(&set["log_max_mb"]).unwrap_or(10).clamp(1, 1000) as u64 * 1024 * 1024;
+            let keep = sqlj::as_int(&set["log_keep"]).unwrap_or(5).clamp(1, 100);
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((path, _)) = g.as_ref().filter(|(_, f)| f.metadata().is_ok_and(|m| m.len() > max)) else { continue };
+            let path = path.clone();
+            let nth = |n: i64| path.with_extension(format!("log.{n}"));
+            for n in (1..keep).rev() {
+                let _ = std::fs::rename(nth(n), nth(n + 1));
+            }
+            let _ = std::fs::rename(&path, nth(1));
+            *g = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok().map(|f| (path, f));
+        }
+    }
+}
+
+impl std::io::Write for LogFile {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if let Some((_, f)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let _ = f.write_all(b);
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn init_logging(file: Option<LogFile>) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "dispatcharr_rs=info,tower_http=info".into());
+    let to_file = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(move || f.clone()).boxed());
+    tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(filter)).with(tracing_subscriber::fmt::layer()).with(to_file).init();
 }
 
 /// Set (or create) a user's password from the terminal, without it ever
@@ -173,170 +223,206 @@ pub fn build_router(state: AppState) -> Router {
     let api_accounts = Router::new()
         .route("/auth/login/", post(auth::login_handler))
         .route("/auth/logout/", post(auth::logout_handler))
+        .route("/auth/proxy-login/", post(users::proxy_login))
         .route("/token/", post(auth::login_handler))
         .route("/token/refresh/", post(auth::token_refresh_handler))
-        .route(
-            "/initialize-superuser/",
-            get(auth::initialize_superuser_status).post(auth::initialize_superuser_handler),
-        )
-        .route("/permissions/", get(auth::list_permissions))
-        .route("/users/", get(auth::list_users))
-        .route("/users/me/", get(auth::current_user_me))
-        .route("/groups/", get(auth::list_groups))
-        .route("/api-keys/generate/", post(auth::generate_api_key))
-        .route("/api-keys/revoke/", post(auth::revoke_api_key))
-        .route("/users/me/app-data/", get(auth::get_app_data_collection))
-        .route(
-            "/users/me/app-data/{key}/",
-            get(auth::get_app_data_key).put(auth::put_app_data_key),
-        );
+        .route("/initialize-superuser/", get(auth::initialize_superuser_status).post(auth::initialize_superuser_handler))
+        .route("/users/", get(users::list).post(users::create))
+        .route("/users/me/", get(users::me).patch(users::edit_me))
+        .route("/users/me/app-data/", get(users::my_apps).delete(users::clear_my_apps))
+        .route("/users/me/app-data/{key}/", get(users::get_app).put(users::put_app).delete(users::delete_app))
+        .route("/users/{id}/", get(users::get).patch(users::edit).put(users::edit).delete(users::delete))
+        .route("/users/{id}/app-data/", get(users::user_apps).delete(users::clear_user_apps))
+        .route("/api-keys/generate/", post(users::generate_key))
+        .route("/api-keys/revoke/", post(users::revoke_key));
 
     let api_core = Router::new()
-        .route("/version/", get(core_api::version_handler))
-        .route("/upstream-update/", get(workers::upstream_update_handler))
-        .route("/settings/env/", get(core_api::environment_handler))
-        .route("/settings/", get(core_api::list_settings))
-        .route(
-            "/settings/{key}/",
-            get(core_api::get_setting)
-                .put(core_api::update_setting)
-                .patch(core_api::update_setting),
-        )
-        .route(
-            "/streamprofiles/",
-            get(core_api::list_stream_profiles).post(core_api::create_stream_profile),
-        )
-        .route(
-            "/streamprofiles/{id}/",
-            patch(core_api::update_stream_profile)
-                .put(core_api::update_stream_profile)
-                .delete(core_api::delete_stream_profile),
-        )
-        .route("/outputprofiles/", get(core_api::list_output_profiles))
-        .route("/useragents/", get(core_api::list_user_agents))
-        .route("/notifications/", get(core_api::list_notifications))
-        .route("/notifications/{id}/dismiss/", post(core_api::dismiss_notification))
-        .route("/system-events/", get(core_api::list_system_events))
-        .route("/timezones/", get(core_api::list_timezones))
-        .route("/logs/", get(core_api::list_log_files))
-        .route("/logs/{name}/", get(core_api::get_log_file))
-        .route("/logs/{name}/download/", get(core_api::get_log_file))
-        .route("/rehash-streams/", post(core_api::rehash_streams));
+        .route("/version/", get(core::version))
+        .route("/upstream-update/", get(workers::upstream_update))
+        .route("/settings/", get(core::list_settings).post(core::create_setting))
+        .route("/settings/env/", get(core::environment))
+        .route("/settings/check/", post(core::check_setting))
+        .route("/settings/{id}/", get(core::get_setting).put(core::edit_setting).patch(core::edit_setting))
+        .route("/streamprofiles/", get(core::list_stream_profiles).post(core::add_stream_profile))
+        .route("/streamprofiles/{id}/", get(core::get_stream_profile).put(core::edit_stream_profile).patch(core::edit_stream_profile).delete(core::delete_stream_profile))
+        .route("/outputprofiles/", get(core::list_output_profiles).post(core::add_output_profile))
+        .route("/outputprofiles/{id}/", get(core::get_output_profile).put(core::edit_output_profile).patch(core::edit_output_profile).delete(core::delete_output_profile))
+        .route("/useragents/", get(core::list_agents).post(core::add_agent))
+        .route("/useragents/{id}/", get(core::get_agent).put(core::edit_agent).patch(core::edit_agent).delete(core::delete_agent))
+        .route("/notifications/", get(core::notifications))
+        .route("/notifications/count/", get(core::notification_count))
+        .route("/notifications/dismiss-all/", post(core::dismiss_all))
+        .route("/notifications/{id}/dismiss/", post(core::dismiss))
+        .route("/system-events/", get(core::system_events))
+        .route("/timezones/", get(core::timezones))
+        .route("/logs/", get(core::log_files))
+        .route("/logs/{name}/", get(core::log_file))
+        .route("/logs/{name}/download/", get(core::log_download))
+        .route("/rehash-streams/", post(core::rehash));
 
     let api_m3u = Router::new()
-        .route(
-            "/accounts/",
-            get(m3u_api::list_m3u_accounts).post(m3u_api::create_m3u_account),
-        )
-        .route(
-            "/accounts/{id}/",
-            patch(m3u_api::update_m3u_account)
-                .put(m3u_api::update_m3u_account)
-                .delete(m3u_api::delete_m3u_account),
-        )
-        .route("/server-groups/", get(m3u_api::list_server_groups))
-        .route("/refresh/", post(m3u_api::refresh_all_m3u))
-        .route("/refresh/{account_id}/", post(m3u_api::refresh_single_m3u));
+        .route("/accounts/", get(m3u::list).post(m3u::create))
+        .route("/accounts/{id}/", get(m3u::get).patch(m3u::edit).put(m3u::edit).delete(m3u::delete))
+        .route("/accounts/{id}/auto-created-channels-count/", get(m3u::auto_channel_count))
+        .route("/accounts/{id}/filters/", get(m3u::list_filters).post(m3u::create_filter))
+        .route("/accounts/{id}/filters/{fid}/", put(m3u::edit_filter).patch(m3u::edit_filter).delete(m3u::delete_filter))
+        .route("/accounts/{id}/group-settings/", patch(m3u::group_settings))
+        .route("/accounts/{id}/profiles/", get(m3u::list_profiles).post(m3u::create_profile))
+        .route("/accounts/{id}/profiles/{pid}/", put(m3u::edit_profile).patch(m3u::edit_profile).delete(m3u::delete_profile))
+        .route("/accounts/{id}/refresh-vod/", post(m3u::refresh_vod))
+        .route("/accounts/{id}/repack-group/", post(m3u::repack))
+        .route("/refresh-account-info/{id}/", post(m3u::refresh_info))
+        .route("/server-groups/", get(m3u::list_server_groups).post(m3u::create_server_group))
+        .route("/server-groups/{id}/", put(m3u::edit_server_group).patch(m3u::edit_server_group).delete(m3u::delete_server_group))
+        .route("/refresh/", post(m3u::refresh_all))
+        .route("/refresh/{account_id}/", post(m3u::refresh_one))
+        .layer(DefaultBodyLimit::max(256 << 20));
 
     let api_channels = Router::new()
-        .route(
-            "/channels/",
-            get(channels_api::list_channels).post(channels_api::create_channel),
-        )
-        .route(
-            "/channels/{id}/",
-            get(channels_api::get_channel)
-                .put(channels_api::update_channel)
-                .patch(channels_api::update_channel)
-                .delete(channels_api::delete_channel),
-        )
-        .route(
-            "/channels/{channel_id}/streams/",
-            get(channels_api::get_channel_streams),
-        )
-        .route("/channels/bulk-delete/", post(channels_api::bulk_delete_channels))
-        .route("/streams/", get(channels_api::list_streams))
-        .route("/streams/bulk-delete/", post(channels_api::bulk_delete_streams))
-        .route(
-            "/groups/",
-            get(channels_api::list_groups).post(channels_api::create_group),
-        )
-        .route("/groups/{id}/", delete(channels_api::delete_group))
-        .route(
-            "/profiles/",
-            get(channels_api::list_profiles).post(channels_api::create_profile),
-        )
-        .route("/logos/", get(channels_api::list_logos))
-        .route("/logos/{id}/cache", get(channels_api::serve_logo_cache))
-        .route("/logos/{id}/cache/", get(channels_api::serve_logo_cache))
-        .route(
-            "/recordings/",
-            get(dvr_api::list_recordings).post(dvr_api::create_recording),
-        )
-        .route("/recordings/{id}/", delete(dvr_api::delete_recording))
-        .route("/recordings/bulk-delete-upcoming/", post(dvr_api::bulk_delete_upcoming))
-        .route("/recordings/{id}/hls/{seg_path}", get(dvr_api::serve_recording_hls))
-        .route(
-            "/recurring-rules/",
-            get(dvr_api::list_recurring_rules).post(dvr_api::create_recurring_rule),
-        )
-        .route("/series-rules/", get(dvr_api::list_series_rules))
-        .route("/series-rules/preview/", get(dvr_api::series_rules_preview).post(dvr_api::series_rules_preview))
-        .route("/series-rules/evaluate/", post(dvr_api::series_rules_evaluate))
-        .route("/dvr/comskip-config/", get(dvr_api::comskip_config));
+        .route("/channels/", get(ch::list).post(ch::create))
+        .route("/channels/ids/", get(ch::list_ids))
+        .route("/channels/summary/", get(ch::summary))
+        .route("/channels/numbers-in-range/", get(ch::numbers_in_range))
+        .route("/channels/by-uuids/", post(ch::by_uuids))
+        .route("/channels/assign/", post(ch::assign))
+        .route("/channels/edit/bulk/", patch(ch::edit_bulk))
+        .route("/channels/edit/bulk-regex/", post(ch::bulk_regex))
+        .route("/channels/bulk-delete/", post(ch::bulk_delete).delete(ch::bulk_delete))
+        .route("/channels/from-stream/", post(ch::from_stream))
+        .route("/channels/from-stream/bulk/", post(ch::from_stream_bulk))
+        .route("/channels/batch-set-epg/", post(ch::batch_set_epg))
+        .route("/channels/match-epg/", post(ch::match_epg))
+        .route("/channels/set-logos-from-epg/", post(ch::logos_from_epg))
+        .route("/channels/set-names-from-epg/", post(ch::names_from_epg))
+        .route("/channels/set-tvg-ids-from-epg/", post(ch::tvg_ids_from_epg))
+        .route("/channels/{id}/", get(ch::get).put(ch::edit).patch(ch::edit).delete(ch::delete))
+        .route("/channels/{id}/streams/", get(ch::channel_streams))
+        .route("/channels/{id}/streams/stats/", get(ch::stream_stats))
+        .route("/channels/{id}/match-epg/", post(ch::match_one))
+        .route("/channels/{id}/reorder/", post(ch::reorder))
+        .route("/channels/{id}/set-epg/", post(ch::set_epg))
+        .route("/streams/", get(st::list).post(st::create))
+        .route("/streams/ids/", get(st::list_ids))
+        .route("/streams/by-ids/", post(st::by_ids))
+        .route("/streams/groups/", get(st::groups))
+        .route("/streams/filter-options/", get(st::filter_options))
+        .route("/streams/regex-preview/", get(st::regex_preview))
+        .route("/streams/bulk-delete/", post(st::bulk_delete).delete(st::bulk_delete))
+        .route("/streams/{id}/", get(st::get).put(st::edit).patch(st::edit).delete(st::delete))
+        .route("/groups/", get(grp::list_groups).post(grp::create_group))
+        .route("/groups/reorder/", post(grp::reorder_groups))
+        .route("/groups/cleanup/", post(grp::cleanup_groups))
+        .route("/groups/{id}/", get(grp::get_group).put(grp::edit_group).patch(grp::edit_group).delete(grp::delete_group))
+        .route("/groups/{id}/claim-custom/", post(grp::claim_group))
+        .route("/groups/{id}/unclaim-custom/", post(grp::unclaim_group))
+        .route("/profiles/", get(grp::list_profiles).post(grp::create_profile))
+        .route("/profiles/{id}/", get(grp::get_profile).put(grp::edit_profile).patch(grp::edit_profile).delete(grp::delete_profile))
+        .route("/profiles/{id}/duplicate/", post(grp::duplicate_profile))
+        .route("/profiles/{id}/channels/bulk-update/", patch(grp::bulk_members))
+        .route("/profiles/{id}/channels/{cid}/", patch(grp::set_member))
+        .route("/logos/", get(grp::list_logos).post(grp::create_logo))
+        .route("/logos/upload/", post(grp::upload_logo))
+        .route("/logos/cleanup/", post(grp::cleanup_logos))
+        .route("/logos/bulk-delete/", delete(grp::bulk_delete_logos))
+        .route("/logos/{id}/", get(grp::get_logo).put(grp::edit_logo).patch(grp::edit_logo).delete(grp::delete_logo))
+        .route("/logos/{id}/cache", get(grp::logo_image))
+        .route("/logos/{id}/cache/", get(grp::logo_image))
+        .route("/recordings/", get(rec::list).post(rec::create))
+        .route("/recordings/bulk-delete-upcoming/", post(rec::bulk_delete_upcoming))
+        .route("/recordings/{id}/", get(rec::get).patch(rec::edit).put(rec::edit).delete(rec::delete))
+        .route("/recordings/{id}/stop/", post(rec::stop))
+        .route("/recordings/{id}/extend/", post(rec::extend))
+        .route("/recordings/{id}/update-metadata/", post(rec::update_metadata))
+        .route("/recordings/{id}/refresh-artwork/", post(rec::refresh_artwork))
+        .route("/recordings/{id}/comskip/", post(rec::comskip))
+        .route("/recordings/{id}/file/", get(rec::file))
+        .route("/recordings/{id}/hls/{seg_path}", get(rec::hls))
+        .route("/recurring-rules/", get(rec::list_rules).post(rec::create_rule))
+        .route("/recurring-rules/{id}/", patch(rec::edit_rule).put(rec::edit_rule).delete(rec::delete_rule))
+        .route("/series-rules/", get(rec::list_series).post(rec::create_series).delete(rec::delete_series))
+        .route("/series-rules/preview/", post(rec::preview))
+        .route("/series-rules/evaluate/", post(rec::evaluate))
+        .route("/series-rules/bulk-remove/", post(rec::bulk_remove))
+        .route("/dvr/comskip-config/", get(rec::comskip_config).post(rec::upload_comskip))
+        .layer(DefaultBodyLimit::max(16 << 20));
 
     let api_epg = Router::new()
-        .route(
-            "/sources/",
-            get(epg_api::list_epg_sources).post(epg_api::create_epg_source),
-        )
-        .route("/sources/{id}/", delete(epg_api::delete_epg_source))
-        .route("/epgdata/", get(epg_api::list_epg_data))
-        .route("/grid/", get(epg_api::epg_grid))
-        .route("/current-programs/", get(epg_api::current_programs))
-        .route("/auto-match/", post(workers::auto_match_epg))
-        .route("/import/", post(epg_api::import_epg));
+        .route("/sources/", get(epg::list_sources).post(epg::create_source))
+        .route("/sources/upload/", post(epg::upload_source))
+        .route("/sources/{id}/", get(epg::get_source).put(epg::edit_source).patch(epg::edit_source).delete(epg::delete_source))
+        .route("/sources/{id}/sd-lineups/", get(epg::sd_unsupported).post(epg::sd_unsupported).delete(epg::sd_unsupported))
+        .route("/sources/{id}/sd-lineups/search/", post(epg::sd_unsupported))
+        .route("/epgdata/", get(epg::list_data))
+        .route("/epgdata/{id}/", get(epg::get_data))
+        .route("/grid/", get(epg::grid))
+        .route("/current-programs/", post(epg::current))
+        .route("/programs/search/", get(epg::search))
+        .route("/programs/{id}/", get(epg::program))
+        .route("/import/", post(epg::import))
+        .layer(DefaultBodyLimit::max(512 << 20));
 
     let api_vod = Router::new()
-        .route("/categories/", get(vod_api::list_vod_categories))
-        .route("/movies/", get(vod_api::list_movies))
-        .route("/series/", get(vod_api::list_series))
-        .route("/episodes/", get(vod_api::list_episodes))
-        .route("/all/", get(vod_api::list_unified_content))
-        .route("/sync/", post(workers::trigger_vod_sync));
+        .route("/categories/", get(vod::categories))
+        .route("/movies/", get(vod::movies))
+        .route("/movies/{id}/", get(vod::movie))
+        .route("/movies/{id}/providers/", get(vod::movie_providers))
+        .route("/movies/{id}/provider-info/", get(vod::movie_info))
+        .route("/series/", get(vod::series))
+        .route("/series/{id}/", get(vod::one_series))
+        .route("/series/{id}/providers/", get(vod::series_providers))
+        .route("/series/{id}/provider-info/", get(vod::series_info))
+        .route("/series/{id}/episodes/", get(vod::series_episodes))
+        .route("/episodes/", get(vod::episodes))
+        .route("/all/", get(vod::all))
+        .route("/vodlogos/", get(vod::logos))
+        .route("/vodlogos/cleanup/", post(vod::cleanup_logos))
+        .route("/vodlogos/bulk-delete/", delete(vod::delete_logos))
+        .route("/vodlogos/{id}/", delete(vod::delete_logo))
+        .route("/vodlogos/{id}/cache/", get(vod::logo_image))
+        .route("/sync/", post(vod::sync_all));
 
     let api_backups = Router::new()
-        .route("/", get(platform_api::list_backups))
-        .route("/create/", post(platform_api::create_backup))
-        .route(
-            "/schedule/",
-            get(platform_api::get_backup_schedule),
-        )
-        .route("/schedule/update/", post(platform_api::update_backup_schedule).put(platform_api::update_backup_schedule))
-        .route("/{filename}/download-token/", post(platform_api::download_token).get(platform_api::download_token))
-        .route("/{filename}/download/", get(platform_api::download_backup))
-        .route("/{filename}/delete/", delete(platform_api::delete_backup).post(platform_api::delete_backup))
-        .route("/{filename}/restore/", post(platform_api::restore_backup));
+        .route("/create/", post(plat::create_backup))
+        .route("/upload/", post(plat::upload_backup))
+        .route("/status/{task}/", get(plat::backup_status))
+        .route("/schedule/", get(plat::get_schedule))
+        .route("/schedule/update/", put(plat::put_schedule).post(plat::put_schedule))
+        .route("/{filename}/download-token/", get(plat::download_token))
+        .route("/{filename}/download/", get(plat::download_backup))
+        .route("/{filename}/delete/", delete(plat::delete_backup))
+        .route("/{filename}/restore/", post(plat::restore_backup))
+        .layer(DefaultBodyLimit::max(1 << 30));
 
     let api_connect = Router::new()
-        .route(
-            "/integrations/",
-            get(platform_api::list_integrations).post(platform_api::create_integration),
-        )
-        .route("/integrations/{id}/", delete(platform_api::delete_integration))
-        .route("/subscriptions/", get(platform_api::list_subscriptions))
-        .route("/logs/", get(platform_api::list_delivery_logs));
+        .route("/integrations/", get(plat::list_integrations).post(plat::create_integration))
+        .route("/integrations/{id}/", get(plat::get_integration).put(plat::edit_integration).patch(plat::edit_integration).delete(plat::delete_integration))
+        .route("/integrations/{id}/test/", post(plat::test_integration))
+        .route("/integrations/{id}/subscriptions/", get(plat::integration_subscriptions))
+        .route("/integrations/{id}/subscriptions/set/", put(plat::set_subscriptions))
+        .route("/subscriptions/", get(plat::list_subscriptions).post(plat::create_subscription))
+        .route("/logs/", get(plat::delivery_logs));
 
     let api_plugins = Router::new()
-        .route("/plugins/", get(platform_api::list_plugins))
-        .route("/repos/", get(platform_api::list_plugin_repos))
-        .route("/repos/available/", get(platform_api::available_plugins))
-        .route("/repos/messages/", get(platform_api::plugin_manifest_messages));
-
-    let api_catchup = Router::new()
-        .route("/sessions/", post(platform_api::create_catchup_session))
-        .route("/sessions/{session_id}/position/", post(platform_api::update_catchup_position).put(platform_api::update_catchup_position))
-        .route("/sessions/{session_id}/", delete(platform_api::delete_catchup_session));
+        .route("/plugins/", get(plat::list_plugins))
+        .route("/plugins/import/", post(plat::no_plugins))
+        .route("/plugins/reload/", post(plat::list_plugins))
+        .route("/plugins/{key}/delete/", delete(plat::no_plugins))
+        .route("/plugins/{key}/enabled/", post(plat::no_plugins))
+        .route("/plugins/{key}/fields/{field}/upload/", post(plat::no_plugins))
+        .route("/plugins/{key}/reload/", post(plat::no_plugins))
+        .route("/plugins/{key}/run/", post(plat::no_plugins))
+        .route("/plugins/{key}/settings/", post(plat::no_plugins))
+        .route("/plugins/{key}/tasks/", get(plat::no_plugins))
+        .route("/repos/", get(plat::plugin_repos).post(plat::no_plugins))
+        .route("/repos/available/", get(plat::plugins_available))
+        .route("/repos/install/", post(plat::no_plugins))
+        .route("/repos/messages/", get(plat::plugin_messages))
+        .route("/repos/messages/{id}/dismiss/", post(plat::no_plugins))
+        .route("/repos/plugin-detail/", post(plat::no_plugins))
+        .route("/repos/preview/", post(plat::no_plugins))
+        .route("/repos/settings/", get(plat::plugin_settings).put(plat::no_plugins))
+        .route("/repos/{id}/", put(plat::no_plugins).delete(plat::no_plugins))
+        .route("/repos/{id}/refresh/", post(plat::no_plugins));
 
     let api_router = Router::new()
         .nest("/accounts", api_accounts)
@@ -348,53 +434,72 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/backups", api_backups)
         .nest("/connect", api_connect)
         .nest("/plugins", api_plugins)
-        .nest("/catchup", api_catchup)
-        .route("/hdhr/devices/", get(hdhr_api::list_devices));
+        .route("/backups/", get(plat::list_backups))
+        .route("/hdhr/devices/", get(hdhr_api::list_devices).post(hdhr_api::create_device))
+        .route("/hdhr/devices/{id}/", put(hdhr_api::edit_device).patch(hdhr_api::edit_device).delete(hdhr_api::delete_device))
+        // Unknown API paths must not answer with the web page.
+        .fallback(api_not_found);
+
+    // Video is compressed already; buffering it for gzip would only delay it.
+    let compress = CompressionLayer::new().compress_when(
+        DefaultPredicate::new()
+            .and(NotForContentType::const_new("video/"))
+            .and(NotForContentType::const_new("audio/mp"))
+            .and(NotForContentType::const_new("application/octet-stream")),
+    );
 
     Router::new()
         .nest("/api", api_router)
-        // Output endpoints
-        .route("/output/m3u", get(output_api::m3u_output_bare))
-        .route("/output/m3u/", get(output_api::m3u_output_bare))
-        .route("/output/m3u/{profile_name}", get(output_api::m3u_output_profile))
-        .route("/output/epg", get(output_api::epg_output_bare))
-        .route("/output/epg/", get(output_api::epg_output_bare))
-        .route("/output/epg/{profile_name}", get(output_api::epg_output_profile))
-        // Xtream Codes endpoints
-        .route("/get.php", get(output_api::xc_get))
-        .route("/xmltv.php", get(output_api::xc_xmltv))
-        .route("/player_api.php", get(output_api::xc_player_api))
-        .route("/panel_api.php", get(output_api::xc_player_api))
-        .route("/live/{username}/{password}/{channel_id}", get(proxy_api::stream_xc))
-        .route("/movie/{username}/{password}/{stream_file}", get(vod_api::stream_xc_movie))
-        .route("/series/{username}/{password}/{stream_file}", get(vod_api::stream_xc_episode))
-        .route("/proxy/catchup/stats/", get(platform_api::catchup_stats))
-        .route("/{username}/{password}/{channel_id}", get(proxy_api::stream_xc))
-        // HDHomeRun endpoints
-        .route("/hdhr/discover.json", get(hdhr_api::discover_bare))
-        .route("/hdhr/lineup.json", get(hdhr_api::lineup_bare))
-        .route("/hdhr/lineup_status.json", get(hdhr_api::lineup_status))
-        .route("/hdhr/device.xml", get(hdhr_api::device_xml))
-        .route("/hdhr/{channel_profile}/discover.json", get(hdhr_api::discover_profile))
-        .route("/hdhr/{channel_profile}/lineup.json", get(hdhr_api::lineup_profile))
-        .route("/hdhr/{channel_profile}/lineup_status.json", get(hdhr_api::lineup_status))
-        .route(
-            "/hdhr/{channel_profile}/output_profile/{output_profile_id}/discover.json",
-            get(hdhr_api::discover_profile_output),
-        )
-        // Live proxy, Safari HLS & stats
-        .route("/proxy/ts/stream/{channel_id}", get(proxy_api::stream_ts))
-        .route("/proxy/hls/live/{channel_id}/index.m3u8", get(proxy_api::hls_live_playlist))
-        .route("/proxy/hls/live/{channel_id}/{seg}", get(proxy_api::hls_live_segment))
-        .route("/proxy/ts/status", get(proxy_api::channel_status))
-        .route("/proxy/ts/stop/{channel_id}", post(proxy_api::stop_channel))
-        .route("/proxy/stats/", get(proxy_api::combined_stats))
-        // WebSocket
-        .route("/ws/", get(proxy_api::ws_handler))
+        // Playlists and guide
+        .route("/output/m3u", get(out::m3u))
+        .route("/output/m3u/", get(out::m3u))
+        .route("/output/m3u/{profile_name}", get(out::m3u_profile))
+        .route("/output/m3u/{profile_name}/", get(out::m3u_profile))
+        .route("/output/epg", get(out::epg))
+        .route("/output/epg/", get(out::epg))
+        .route("/output/epg/{profile_name}", get(out::epg_profile))
+        .route("/output/epg/{profile_name}/", get(out::epg_profile))
+        // Xtream Codes
+        .route("/get.php", get(out::xc_get))
+        .route("/xmltv.php", get(out::xc_xmltv))
+        .route("/player_api.php", get(out::player_api).post(out::player_api))
+        .route("/panel_api.php", get(out::panel_api).post(out::panel_api))
+        .route("/live/{username}/{password}/{channel_id}", get(proxy::stream_xc))
+        .route("/movie/{username}/{password}/{stream_file}", get(vod::xc_movie))
+        .route("/series/{username}/{password}/{stream_file}", get(vod::xc_episode))
+        .route("/timeshift/{username}/{password}/{duration}/{start}/{channel}", get(proxy::timeshift_path))
+        .route("/streaming/timeshift.php", get(proxy::timeshift_query))
+        .route("/{username}/{password}/{channel_id}", get(proxy::stream_xc))
+        // HDHomeRun
+        .route("/hdhr", get(hdhr_api::root))
+        .route("/hdhr/", get(hdhr_api::root))
+        .route("/hdhr/{*path}", get(hdhr_api::serve).post(hdhr_api::serve))
+        // Live streams, films and statistics
+        .route("/proxy/ts/stream/{channel_id}", get(proxy::stream_ts))
+        .route("/proxy/hls/live/{channel_id}/index.m3u8", get(proxy::hls_live_playlist))
+        .route("/proxy/hls/live/{channel_id}/{seg}", get(proxy::hls_live_segment))
+        .route("/proxy/ts/status", get(proxy::status))
+        .route("/proxy/ts/status/{channel_id}", get(proxy::channel_status))
+        .route("/proxy/ts/stop/{channel_id}", post(proxy::stop_channel))
+        .route("/proxy/ts/stop_client/{channel_id}", post(proxy::stop_client))
+        .route("/proxy/ts/change_stream/{channel_id}", post(proxy::change_stream))
+        .route("/proxy/ts/next_stream/{channel_id}", post(proxy::next_stream))
+        .route("/proxy/vod/stats/", get(vod::stats))
+        .route("/proxy/vod/stop_client/", post(vod::stop_client))
+        .route("/proxy/vod/{kind}/{uuid}", get(vod::stream))
+        .route("/proxy/catchup/stats/", get(proxy::catchup_stats))
+        .route("/proxy/catchup/programs/", post(proxy::catchup_programs))
+        .route("/proxy/catchup/stop_client/", post(proxy::catchup_stop))
+        .route("/proxy/stats/", get(proxy::combined_stats))
+        .route("/ws/", get(proxy::ws_handler))
         // Embedded React SPA
         .fallback(static_ui::serve_static_or_spa)
         .layer(middleware::from_fn_with_state(state.clone(), gate::gatekeeper))
-        .layer(CompressionLayer::new())
+        .layer(compress)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn api_not_found() -> sqlj::ApiErr {
+    sqlj::ApiErr::not_found("Not found")
 }

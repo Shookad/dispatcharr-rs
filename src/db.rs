@@ -46,7 +46,9 @@ pub async fn init_db(data_dir: &Path, apply_restore: bool) -> Result<SqlitePool,
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(30))
+        .with_regexp();
 
     let pool = SqlitePoolOptions::new()
         .max_connections(16)
@@ -54,7 +56,9 @@ pub async fn init_db(data_dir: &Path, apply_restore: bool) -> Result<SqlitePool,
         .await?;
 
     run_migrations(&pool).await?;
+    upgrade_schema(&pool).await?;
     seed_defaults(&pool).await?;
+    seed_settings(&pool).await?;
     Ok(pool)
 }
 
@@ -499,5 +503,233 @@ async fn seed_defaults(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .await?;
     }
 
+    Ok(())
+}
+
+/// Columns added since the first release: (table, column, definition).
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("accounts_user", "avatar_config", "TEXT NOT NULL DEFAULT '{}'"),
+    ("accounts_user", "first_name", "TEXT NOT NULL DEFAULT ''"),
+    ("accounts_user", "last_name", "TEXT NOT NULL DEFAULT ''"),
+    ("core_systemevent", "channel_uuid", "TEXT"),
+    ("core_systemevent", "channel_name", "TEXT"),
+    ("core_systemnotification", "notification_key", "TEXT"),
+    ("core_systemnotification", "action_data", "TEXT NOT NULL DEFAULT '{}'"),
+    ("core_systemnotification", "admin_only", "INTEGER NOT NULL DEFAULT 1"),
+    ("m3u_m3uaccount", "cron_expression", "TEXT NOT NULL DEFAULT ''"),
+    ("m3u_m3uaccount", "last_attempt", "TEXT"),
+    ("m3u_m3uaccountprofile", "search_pattern", "TEXT NOT NULL DEFAULT ''"),
+    ("m3u_m3uaccountprofile", "replace_pattern", "TEXT NOT NULL DEFAULT ''"),
+    ("m3u_m3uaccountprofile", "exp_date", "TEXT"),
+    ("m3u_m3ufilter", "custom_properties", "TEXT NOT NULL DEFAULT '{}'"),
+    ("epg_epgsource", "username", "TEXT"),
+    ("epg_epgsource", "password", "TEXT"),
+    ("epg_epgsource", "created_at", "TEXT"),
+    ("epg_epgsource", "cron_expression", "TEXT NOT NULL DEFAULT ''"),
+    ("epg_epgsource", "last_attempt", "TEXT"),
+    ("epg_epgdata", "programs_at", "TEXT"),
+    ("epg_programdata", "custom_properties", "TEXT NOT NULL DEFAULT '{}'"),
+    ("channels_stream", "is_stale", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels_stream", "last_seen", "TEXT"),
+    ("channels_stream", "stream_id", "INTEGER"),
+    ("channels_stream", "stream_chno", "REAL"),
+    ("channels_stream", "stream_stats_updated_at", "TEXT"),
+    ("channels_channel", "tvc_guide_stationid", "TEXT"),
+    ("channels_channel", "is_adult", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels_channel", "is_catchup", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels_channel", "catchup_days", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels_channel", "is_radio", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels_channel", "hidden_from_output", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels_channel", "auto_created_by_id", "INTEGER REFERENCES m3u_m3uaccount(id) ON DELETE SET NULL"),
+    ("channels_recurringrecordingrule", "start_date", "TEXT"),
+    ("channels_recurringrecordingrule", "end_date", "TEXT"),
+    ("channels_recurringrecordingrule", "updated_at", "TEXT"),
+    ("connect_eventsubscription", "payload_template", "TEXT"),
+    ("connect_deliverylog", "response_payload", "TEXT"),
+    ("vod_movie", "uuid", "TEXT"),
+    ("vod_movie", "description", "TEXT"),
+    ("vod_movie", "year", "INTEGER"),
+    ("vod_movie", "rating", "TEXT"),
+    ("vod_movie", "genre", "TEXT"),
+    ("vod_movie", "duration_secs", "INTEGER"),
+    ("vod_movie", "tmdb_id", "TEXT"),
+    ("vod_movie", "imdb_id", "TEXT"),
+    ("vod_movie", "container_extension", "TEXT"),
+    ("vod_movie", "created_at", "TEXT"),
+    ("vod_movie", "updated_at", "TEXT"),
+    ("vod_series", "uuid", "TEXT"),
+    ("vod_series", "description", "TEXT"),
+    ("vod_series", "year", "INTEGER"),
+    ("vod_series", "rating", "TEXT"),
+    ("vod_series", "genre", "TEXT"),
+    ("vod_series", "tmdb_id", "TEXT"),
+    ("vod_series", "imdb_id", "TEXT"),
+    ("vod_series", "created_at", "TEXT"),
+    ("vod_series", "updated_at", "TEXT"),
+    ("vod_episode", "uuid", "TEXT"),
+    ("vod_episode", "description", "TEXT"),
+    ("vod_episode", "air_date", "TEXT"),
+    ("vod_episode", "rating", "TEXT"),
+    ("vod_episode", "duration_secs", "INTEGER"),
+    ("vod_episode", "logo_url", "TEXT"),
+    ("vod_episode", "container_extension", "TEXT"),
+];
+
+const ADDED_OBJECTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS accounts_user_channel_profiles (
+        user_id INTEGER NOT NULL REFERENCES accounts_user(id) ON DELETE CASCADE,
+        channelprofile_id INTEGER NOT NULL REFERENCES channels_channelprofile(id) ON DELETE CASCADE,
+        PRIMARY KEY (user_id, channelprofile_id))",
+    "CREATE TABLE IF NOT EXISTS core_notificationdismissal (
+        user_id INTEGER NOT NULL REFERENCES accounts_user(id) ON DELETE CASCADE,
+        notification_id INTEGER NOT NULL REFERENCES core_systemnotification(id) ON DELETE CASCADE,
+        action_taken TEXT, dismissed_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (user_id, notification_id))",
+    "CREATE TABLE IF NOT EXISTS channels_channeloverride (
+        channel_id INTEGER PRIMARY KEY REFERENCES channels_channel(id) ON DELETE CASCADE,
+        name TEXT, channel_number REAL,
+        channel_group_id INTEGER REFERENCES channels_channelgroup(id) ON DELETE SET NULL,
+        logo_id INTEGER REFERENCES channels_logo(id) ON DELETE SET NULL,
+        tvg_id TEXT, tvc_guide_stationid TEXT,
+        epg_data_id INTEGER REFERENCES epg_epgdata(id) ON DELETE SET NULL,
+        stream_profile_id INTEGER REFERENCES core_streamprofile(id) ON DELETE SET NULL,
+        is_radio INTEGER)",
+    "CREATE TABLE IF NOT EXISTS channels_channelgroupm3uaccount (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_group_id INTEGER NOT NULL REFERENCES channels_channelgroup(id) ON DELETE CASCADE,
+        m3u_account_id INTEGER NOT NULL REFERENCES m3u_m3uaccount(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 1, auto_channel_sync INTEGER NOT NULL DEFAULT 0,
+        auto_sync_channel_start REAL, auto_sync_channel_end REAL,
+        custom_properties TEXT NOT NULL DEFAULT '{}',
+        last_seen TEXT, is_stale INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(channel_group_id, m3u_account_id))",
+    "CREATE TABLE IF NOT EXISTS vod_vodcategoryrelation (
+        category_id INTEGER NOT NULL REFERENCES vod_vodcategory(id) ON DELETE CASCADE,
+        m3u_account_id INTEGER NOT NULL REFERENCES m3u_m3uaccount(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 1, custom_properties TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (category_id, m3u_account_id))",
+    "CREATE INDEX IF NOT EXISTS idx_channelstream_stream ON channels_channelstream(stream_id)",
+    "CREATE INDEX IF NOT EXISTS idx_channel_group ON channels_channel(channel_group_id)",
+    "CREATE INDEX IF NOT EXISTS idx_channel_logo ON channels_channel(logo_id)",
+    "CREATE INDEX IF NOT EXISTS idx_channel_epg ON channels_channel(epg_data_id)",
+    "CREATE INDEX IF NOT EXISTS idx_channel_number ON channels_channel(channel_number)",
+    "CREATE INDEX IF NOT EXISTS idx_stream_group ON channels_stream(channel_group_id)",
+    "CREATE INDEX IF NOT EXISTS idx_membership_channel ON channels_channelprofile_membership(channel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_program_start ON epg_programdata(start_time)",
+    "CREATE INDEX IF NOT EXISTS idx_epgdata_tvg ON epg_epgdata(tvg_id)",
+    // Earlier versions inserted the whole VOD catalogue again on every sync.
+    "DELETE FROM vod_movie WHERE stream_id IS NOT NULL AND id NOT IN (SELECT MIN(id) FROM vod_movie GROUP BY m3u_account_id, stream_id)",
+    "DELETE FROM vod_series WHERE series_id IS NOT NULL AND id NOT IN (SELECT MIN(id) FROM vod_series GROUP BY m3u_account_id, series_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_vod_movie ON vod_movie(m3u_account_id, stream_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_vod_series ON vod_series(m3u_account_id, series_id)",
+    "DROP VIEW IF EXISTS v_channel",
+    // Every channel with the user's overrides applied (the `e_` columns).
+    "CREATE VIEW v_channel AS SELECT c.*,
+        COALESCE(o.name, c.name) AS e_name,
+        COALESCE(o.channel_number, c.channel_number) AS e_number,
+        COALESCE(o.channel_group_id, c.channel_group_id) AS e_group_id,
+        COALESCE(o.logo_id, c.logo_id) AS e_logo_id,
+        COALESCE(o.tvg_id, c.tvg_id) AS e_tvg_id,
+        COALESCE(o.tvc_guide_stationid, c.tvc_guide_stationid) AS e_tvc,
+        COALESCE(o.epg_data_id, c.epg_data_id) AS e_epg_id,
+        COALESCE(o.stream_profile_id, c.stream_profile_id) AS e_profile_id,
+        COALESCE(o.is_radio, c.is_radio) AS e_is_radio,
+        o.channel_id IS NOT NULL AS has_override,
+        o.channel_number IS NOT NULL AS number_overridden
+      FROM channels_channel c LEFT JOIN channels_channeloverride o ON o.channel_id = c.id",
+];
+
+/// Bring an existing database up to date. Only adds; safe to run repeatedly.
+async fn upgrade_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // The view must not refer to a table while its columns change.
+    sqlx::query("DROP VIEW IF EXISTS v_channel").execute(&mut *tx).await?;
+    let mut added = std::collections::HashSet::new();
+    for (table, column, def) in ADDED_COLUMNS {
+        let has: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(&mut *tx)
+            .await?;
+        if has == 0 {
+            sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}")).execute(&mut *tx).await?;
+            added.insert(format!("{table}.{column}"));
+        }
+    }
+    for sql in ADDED_OBJECTS {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    // Link provider groups to their accounts, as a refresh now does.
+    sqlx::query(
+        "INSERT OR IGNORE INTO channels_channelgroupm3uaccount (channel_group_id, m3u_account_id, last_seen)
+         SELECT DISTINCT channel_group_id, m3u_account_id, datetime('now') FROM channels_stream
+         WHERE channel_group_id IS NOT NULL AND m3u_account_id IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await?;
+    if added.contains("channels_stream.last_seen") {
+        sqlx::query("UPDATE channels_stream SET last_seen = updated_at").execute(&mut *tx).await?;
+    }
+    if added.contains("epg_programdata.custom_properties") {
+        // Rows from before this version hold raw XMLTV times and never matched a lookup.
+        sqlx::query("DELETE FROM epg_programdata WHERE start_time NOT LIKE '____-__-__ __:__:__'").execute(&mut *tx).await?;
+        sqlx::query("UPDATE epg_epgsource SET updated_at = NULL").execute(&mut *tx).await?;
+    }
+    if added.contains("m3u_m3uaccount.cron_expression") {
+        // A refresh interrupted by a restart must not stay "in progress".
+        sqlx::query("UPDATE m3u_m3uaccount SET status = 'idle' WHERE locked = 1").execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    for sql in [
+        "UPDATE m3u_m3uaccount SET status = 'idle' WHERE status IN ('fetching','parsing')",
+        "UPDATE epg_epgsource SET status = 'idle' WHERE status IN ('fetching','parsing')",
+        // Provider connections are counted per account profile.
+        "INSERT INTO m3u_m3uaccountprofile (m3u_account_id, name, max_streams, is_active, is_default)
+         SELECT id, name || ' Default', max_streams, 1, 1 FROM m3u_m3uaccount a WHERE NOT EXISTS (SELECT 1 FROM m3u_m3uaccountprofile p WHERE p.m3u_account_id=a.id AND p.is_default=1)",
+        "UPDATE vod_movie SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL",
+        "UPDATE vod_series SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL",
+        "UPDATE vod_episode SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL",
+    ] {
+        sqlx::query(sql).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// Create the grouped settings rows the web UI edits, carrying over the
+/// single-value settings older versions used.
+async fn seed_settings(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let old: std::collections::HashMap<String, serde_json::Value> =
+        sqlx::query_as::<_, (String, String)>("SELECT key, value FROM core_coresettings")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, serde_json::from_str(&v).ok()?)))
+            .collect();
+    for (key, _) in crate::settings::GROUPS {
+        if old.contains_key(*key) || *key == "network_access" {
+            continue;
+        }
+        let mut v = crate::settings::defaults(key);
+        let mut carry = |field: &str, from: &str| {
+            if let Some(x) = old.get(from).filter(|x| !x.is_null()) {
+                v[field] = x.clone();
+            }
+        };
+        match *key {
+            "stream_settings" => {
+                carry("default_stream_profile", "default_stream_profile_id");
+                carry("m3u_hash_key", "m3u_hash_key");
+                carry("hdhr_tuner_count", "hdhr_tuner_count");
+            }
+            "proxy_settings" => carry("stream_retry_timeout", "stream_retry_timeout"),
+            _ => {}
+        }
+        sqlx::query("INSERT OR IGNORE INTO core_coresettings (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(v.to_string())
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query("INSERT OR IGNORE INTO core_coresettings (key, value) VALUES ('network_access', '{}')").execute(pool).await?;
     Ok(())
 }
